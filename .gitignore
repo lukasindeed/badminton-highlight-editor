@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.DS_Store
+Thumbs.db
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.jpg
+*.jpeg
+*.png
+*.tmp
+tmp/
+scratch/
