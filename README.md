@@ -4,6 +4,7 @@
 
 ## 核心标准
 
+- **按剪辑日期集中归档**。当天剪好的视频统一放进 `精彩剪辑/YYYY-MM-DD/`，方便一次选中全部 MP4 发布。同一天分几次剪、原片是哪天拍的，都放在同一个文件夹。原片留在原处，预览和质检文件放在临时目录。如有回合目录，与成片放在一起并使用相对链接。
 - **纯剪辑、不加特效**：100% 保留原声与 `1.0x` 原速，不加 BGM、滤镜、慢动作或花哨转场（仅切点 15ms 微淡入淡出防爆音）。
 - **原画质原帧率**：保留原生分辨率（如 `1920×1080`）、严格恒定原生帧率（如 `60 fps` CFR）与 `BT.709` 色彩；导出为全平台硬件友好的 `H.264 High@L4.2`（`-bf 0` 无 B 帧重排延迟、1 秒关键帧、`AAC 48 kHz 立体声 256 kbps`、`+faststart`）。
 - **正向无镜像横屏**：先抽帧核验方向再旋转（支持 `none` / `flip180` / `cw90` / `ccw90`），彻底清除 MP4 Display Matrix 旋转标记。
@@ -68,10 +69,10 @@ python scripts/inspect_and_preview.py --src input.mp4 --out-dir ./tmp --rotate f
 # 3. 抽帧测量近场击球音画延迟（生成 60fps 触球接触表）
 python scripts/check_av_sync.py --video input.mp4 --rotate flip180 --out-dir ./tmp/sync_src --windows "42-55,91-101,161-171"
 
-# 4. 按实测延迟补偿（如 90ms）导出零漂移精彩合集
+# 4. 按实测延迟补偿，导出到工作区当天的成片目录
 python scripts/export_highlights.py \
   --src input.mp4 \
-  --out output_精彩剪辑.mp4 \
+  --workspace . \
   --rotate flip180 \
   --fps 60 \
   --crf 16 \
@@ -79,5 +80,7 @@ python scripts/export_highlights.py \
   --clips "42.00-55.30,60.20-66.80,90.90-101.00"
 
 # 5. 成片封装与 60fps 触球同步验收
-python scripts/check_av_sync.py --video output_精彩剪辑.mp4 --rotate none --out-dir ./tmp/sync_verify --verify --expected-fps 60
+python scripts/check_av_sync.py --video "<导出时打印的实际成片路径>" --rotate none --out-dir ./tmp/sync_verify --verify --expected-fps 60
 ```
+
+默认使用电脑本地日期，首次导出自动建目录，后续导出复用当天目录。同名成片自动加上 `_02`、`_03` 等序号，实际路径见 `Saved:`。跨午夜处理同一批视频时，统一传入 `--edit-date YYYY-MM-DD` 指定开始剪辑的日期。也可用 `--out` 代替 `--workspace` 指定完整路径，已有文件不会被覆盖。

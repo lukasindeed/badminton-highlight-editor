@@ -10,7 +10,10 @@ Zero-drift, sample-exact, calibrated badminton highlight exporter.
 - Writes atomically via a temporary file so interrupted runs never corrupt existing outputs.
 """
 import argparse
+from datetime import date
+from itertools import count
 import os
+from pathlib import Path
 import subprocess
 import tempfile
 import time
@@ -33,8 +36,27 @@ def parse_clips(clips_str):
     return clips
 
 
+def publish(tmp_out, out_path, auto_version):
+    """Claim the final name atomically, even when two same-day exports finish together."""
+    base = target = Path(out_path)
+    for version in count(1):
+        if version > 1:
+            target = base.with_name(f'{base.stem}_{version:02d}{base.suffix}')
+        try:
+            if os.name == 'nt':
+                os.rename(tmp_out, target)
+            else:
+                os.link(tmp_out, target)  # Caller unlinks the temporary name.
+        except FileExistsError:
+            if not auto_version:
+                raise
+            continue
+        return str(target)
+
+
 def export_highlights(src, out_path, clips, rotate_mode='flip180', fps=60, crf=16,
-                      preset='medium', audio_advance_ms=0.0, declick_ms=15.0):
+                      preset='medium', audio_advance_ms=0.0, declick_ms=15.0,
+                      auto_version=False):
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     audio_advance_s = audio_advance_ms / 1000.0
     declick_s = declick_ms / 1000.0
@@ -92,7 +114,10 @@ def export_highlights(src, out_path, clips, rotate_mode='flip180', fps=60, crf=1
         filter_parts.append('[vc]null[vout]')
 
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    tmp_out = out_path + '.export.tmp.mp4'
+    # Concurrent exports must never share an FFmpeg output, even for identical stems.
+    with tempfile.NamedTemporaryFile(dir=Path(out_path).parent, suffix='.export.tmp',
+                                     delete=False) as tmp:
+        tmp_out = tmp.name
 
     with tempfile.NamedTemporaryFile('w', suffix='.filter.txt', encoding='utf-8', delete=False) as tf:
         tf.write(';\n'.join(filter_parts))
@@ -123,6 +148,7 @@ def export_highlights(src, out_path, clips, rotate_mode='flip180', fps=60, crf=1
             '-ar', '48000',
             '-ac', '2',
             '-movflags', '+faststart',
+            '-f', 'mp4',
             tmp_out,
         ]
 
@@ -136,7 +162,8 @@ def export_highlights(src, out_path, clips, rotate_mode='flip180', fps=60, crf=1
             print('EXPORT FAILED:\n', r.stderr[-1500:])
             raise SystemExit(r.returncode)
 
-        os.replace(tmp_out, out_path)
+        out_path = publish(tmp_out, out_path, auto_version)
+        print(f'Saved: {out_path}')
         sz_mb = os.path.getsize(out_path) / (1024 * 1024)
         print(f'SUCCESS in {dt:.1f}s | Output size: {sz_mb:.2f} MB')
     finally:
@@ -152,7 +179,12 @@ def export_highlights(src, out_path, clips, rotate_mode='flip180', fps=60, crf=1
 def main():
     ap = argparse.ArgumentParser(description='Export zero-drift calibrated badminton highlights.')
     ap.add_argument('--src', required=True, help='Source video path')
-    ap.add_argument('--out', required=True, help='Destination highlight MP4 path')
+    dest = ap.add_mutually_exclusive_group()
+    dest.add_argument('--workspace', type=Path, default=Path.cwd(),
+                      help='Video workspace for daily exports (default: current directory)')
+    dest.add_argument('--out', type=Path, help='Explicit destination highlight MP4 path')
+    ap.add_argument('--edit-date', type=date.fromisoformat, default=date.today(),
+                    help='Local batch date YYYY-MM-DD (default: today)')
     ap.add_argument('--clips', required=True, help='Comma-separated start-end pairs in seconds, e.g. "42.0-55.3,60.2-66.8"')
     ap.add_argument('--rotate', choices=['none', 'flip180', 'cw90', 'ccw90'], default='flip180')
     ap.add_argument('--fps', type=int, default=60)
@@ -165,9 +197,18 @@ def main():
     args = ap.parse_args()
 
     clips = parse_clips(args.clips)
+    if args.out is None:
+        folder = args.workspace.resolve() / '精彩剪辑' / args.edit_date.isoformat()
+        out = folder / f'{Path(args.src).stem}_精彩剪辑.mp4'
+    else:
+        out = args.out
+        if out.exists():
+            ap.error(f'Output already exists: {out}. Choose a unique --out path.')
+
     export_highlights(
         src=args.src,
-        out_path=args.out,
+        out_path=str(out),
+        auto_version=args.out is None,
         clips=clips,
         rotate_mode=args.rotate,
         fps=args.fps,

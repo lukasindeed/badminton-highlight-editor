@@ -7,8 +7,8 @@ description: >-
   vertical/rotated orientation to normal upright horizontal view without
   mirroring, keep only exciting highlight rallies, keep original stereo audio
   and 1.0x speed (pure cut only, no BGM/effects/speed changes), calibrate and
-  verify zero-drift audio-video impact sync, and export to the workspace without
-  modifying the source file.
+  verify zero-drift audio-video impact sync, and group all finished reels by local
+  editing date for batch publishing without changing sources.
 ---
 
 # Badminton Highlight Editor
@@ -57,8 +57,12 @@ Apply all of these automatically unless the user explicitly overrides one:
      A/V duration mismatch and zero cumulative drift.
 6. **File Safety & Naming**:
    - Never modify or overwrite the original video.
-   - Save final output in the active workspace (or next to the source video) as:
-     `<workspace>/<source_stem>_精彩剪辑.mp4` (unless user specifies another path).
+   - **按剪辑日期集中归档**. All MP4s edited on the same local day go directly
+     in `<workspace>/精彩剪辑/YYYY-MM-DD/` for batch publishing. Reuse this folder
+     across requests. Never split it by task, source, recording date or rally.
+     Honor an explicit user destination.
+   - Keep originals in place. Exclude the output tree and existing
+     `*_精彩剪辑*.mp4` files from automatic source discovery.
 
 ---
 
@@ -133,14 +137,27 @@ python "<skill_dir>/scripts/check_av_sync.py" \
 
 ### Step 4: Export Highlight Reel (Zero-Drift Calibrated Pipeline)
 
-Run [export_highlights.py](./scripts/export_highlights.py) with the selected
+Use the active video workspace (or the local source's parent if none).
+Capture the local editing date once at the start of the batch. Pass the
+same workspace and date to every export, even if a job crosses midnight.
+The exporter creates or reuses the day folder automatically. It appends
+`_02`, `_03`, etc. on filename collisions. Use the exact printed `Saved:`
+path for verification, indexing and delivery. Use `--out` instead of
+`--workspace` only for an explicitly requested output path.
+
+Keep previews, logs and contact sheets in scratch. If producing a
+`精彩回合目录.html`, save it beside the MP4s with relative links. Preserve
+earlier entries or use a distinct index filename if an index already exists.
+
+For each source, run [export_highlights.py](./scripts/export_highlights.py) with the selected
 clips (`start-end,...`), confirmed `--rotate`, source native `--fps`, and
 calibrated `--audio-advance-ms`:
 
 ```bash
 python "<skill_dir>/scripts/export_highlights.py" \
   --src "<source_video>" \
-  --out "<workspace>/<source_stem>_精彩剪辑.mp4" \
+  --workspace "<workspace>" \
+  --edit-date "<YYYY-MM-DD>" \
   --rotate flip180 \
   --fps 60 \
   --crf 16 \
@@ -156,7 +173,7 @@ Before replying to the user, verify the final exported file directly (with
 
 ```bash
 python "<skill_dir>/scripts/check_av_sync.py" \
-  --video "<workspace>/<source_stem>_精彩剪辑.mp4" \
+  --video "<saved_mp4_path>" \
   --rotate none \
   --out-dir "<scratch_dir>/sync_verify" \
   --verify \
@@ -176,8 +193,12 @@ Confirm ALL checks pass:
 
 ### Step 6: Deliver Concise Summary
 
+Check this batch against the source list in the shared day folder,
+verify each actual file (including any renamed outputs), and test any index
+links from that folder. Report any missing or failed exports explicitly.
+
 Reply in the user's language (default Chinese) with:
-- Clickable `file:///` link to the exported `.mp4`.
+- Clickable links to the day folder, each new MP4 and any relevant index.
 - Compact table of output specs (resolution/orientation, FPS, bitrate/encoding,
   audio sync calibration applied, duration/size).
 - Numbered list of included highlight rallies (original timestamps, duration,
