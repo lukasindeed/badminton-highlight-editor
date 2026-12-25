@@ -808,7 +808,7 @@ def render_scoreboard_card(
 # ---------------------------------------------------------------------------
 
 def _probe_video_info(ff, src, rotate_mode):
-    p = subprocess.run([ff, '-i', src], capture_output=True, text=True)
+    p = subprocess.run([ff, '-i', src], capture_output=True, encoding='utf-8', errors='replace')
     dur = 0.0
     w, h = 1920, 1080
     for line in p.stderr.splitlines():
@@ -824,6 +824,9 @@ def _probe_video_info(ff, src, rotate_mode):
                     if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
                         w, h = int(parts[0]), int(parts[1])
                         break
+        if rotate_mode == 'none' and 'rotation of' in line:
+            if round(float(line.split('rotation of')[1].split()[0])) % 180 == 90:
+                w, h = h, w
     if rotate_mode in ('cw90', 'ccw90'):
         w, h = h, w
     return w, h, dur

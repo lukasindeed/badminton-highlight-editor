@@ -81,6 +81,8 @@ def export_highlights(
     score_scale=1.12,
     score_flash_ms=450.0,
     placement_preview=None,
+    round_part=False,
+    canvas=None,
 ):
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     audio_advance_s = audio_advance_ms / 1000.0
@@ -116,6 +118,8 @@ def export_highlights(
         s = round(s_raw * fps) / float(fps)
         e = round(e_raw * fps) / float(fps)
         nf = int(round((e - s) * fps))
+        if nf < 1:
+            raise ValueError(f'Clip is shorter than one frame: {s_raw}-{e_raw}')
         ns = int(round(nf * 48000.0 / float(fps)))
         dur = nf / float(fps)
         total_frames += nf
@@ -143,7 +147,7 @@ def export_highlights(
         a_chain = (
             f'[{i}:a]aresample=48000:async=1,'
             f'atrim=start={a_start:.6f},asetpts=PTS-STARTPTS,'
-            f'atrim=start_sample=0:end_sample={ns},asetpts=PTS-STARTPTS'
+            f'atrim=start_sample=0:end_sample={ns},apad=whole_len={ns},asetpts=PTS-STARTPTS'
         )
         if fade_d > 0.0:
             a_chain += f',afade=t=in:st=0:d={fade_d:.4f},afade=t=out:st={fade_out_st:.6f}:d={fade_d:.4f}'
@@ -192,6 +196,14 @@ def export_highlights(
             f'[vrot][sb]overlay=x={sb_x}:y={sb_y}:eof_action=repeat:format=yuv420[vout]'
         )
 
+    if canvas:
+        # Fit mixed-size footage only after rendering its native scoreboard.
+        w, h = canvas
+        filter_parts.append(
+            f'[vout]scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,'
+            f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1[fitted]'
+        )
+
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     # Concurrent exports must never share an FFmpeg output, even for identical stems.
     with tempfile.NamedTemporaryFile(dir=Path(out_path).parent, suffix='.export.tmp',
@@ -205,7 +217,7 @@ def export_highlights(
     try:
         cmd += [
             '-/filter_complex', filter_script,
-            '-map', '[vout]',
+            '-map', '[fitted]' if canvas else '[vout]',
             '-map', '[aout]',
             '-c:v', 'libx264',
             '-profile:v', 'high',
@@ -222,14 +234,18 @@ def export_highlights(
             '-color_trc', 'bt709',
             '-fps_mode', 'cfr',
             '-r', str(fps),
-            '-c:a', 'aac',
-            '-b:a', '256k',
             '-ar', '48000',
             '-ac', '2',
-            '-movflags', '+faststart',
-            '-f', 'mp4',
-            tmp_out,
+            '-movie_timescale', '48000',
+            '-progress', 'pipe:1',
         ]
+        if round_part:
+            # PCM avoids AAC priming/padding at internal joins. Every video
+            # frame spans exactly 1000 ticks in the temporary MOV files.
+            cmd += ['-c:a', 'pcm_s16le', '-video_track_timescale', str(fps * 1000), '-f', 'mov']
+        else:
+            cmd += ['-c:a', 'aac', '-b:a', '256k', '-movflags', '+faststart', '-f', 'mp4']
+        cmd.append(tmp_out)
 
         print(f'Exporting {n} clips -> {out_path}')
         print(f'  Planned: {total_frames} frames ({total_frames / fps:.2f}s), {total_samples} audio samples')
@@ -245,16 +261,19 @@ def export_highlights(
                 for w in resolved_match['warnings']:
                     print(f'    ! {w}')
         t0 = time.time()
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, encoding='utf-8', errors='replace')
         dt = time.time() - t0
         if r.returncode != 0:
             print('EXPORT FAILED:\n', r.stderr[-1500:])
             raise SystemExit(r.returncode)
 
+        check_frame_count(r.stdout, total_frames)
         out_path = publish(tmp_out, out_path, auto_version)
-        print(f'Saved: {out_path}')
+        if not round_part:
+            print(f'Saved: {out_path}')
         sz_mb = os.path.getsize(out_path) / (1024 * 1024)
         print(f'SUCCESS in {dt:.1f}s | Output size: {sz_mb:.2f} MB')
+        return total_frames
     finally:
         if os.path.exists(filter_script):
             os.remove(filter_script)
@@ -265,6 +284,12 @@ def export_highlights(
                 pass
         if sb_workdir and os.path.isdir(sb_workdir):
             shutil.rmtree(sb_workdir, ignore_errors=True)
+
+
+def check_frame_count(progress, expected):
+    frames = [int(line.split('=')[1]) for line in progress.splitlines() if line.startswith('frame=')]
+    if not frames or frames[-1] != expected:
+        raise ValueError(f'Expected {expected} frames, encoded {frames[-1] if frames else "unknown"}')
 
 
 def main():

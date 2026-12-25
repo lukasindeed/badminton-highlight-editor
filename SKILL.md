@@ -9,9 +9,9 @@ description: >-
   and 1.0x speed (no BGM/filters/speed changes), track continuous multi-game
   15/21-point match scores (with deuce/cap, side-swap, and opponent-change
   detection) and overlay a BWF-style live scoreboard in an auto-detected blank
-  corner, calibrate and verify zero-drift audio-video impact sync, and group
-  all finished reels by local editing date for batch publishing without
-  changing sources.
+  corner, calibrate and verify zero-drift audio-video impact sync, and merge
+  each editing round into one reel (separate singles and doubles if both
+  occur) in the shared local editing-date folder without changing sources.
 ---
 
 # Badminton Highlight Editor
@@ -113,13 +113,19 @@ Apply all of these automatically unless the user explicitly overrides one:
      `ffconcat` RGBA scoreboard overlay after rotation so every clip maintains
      `0.000 ms` A/V duration mismatch and zero cumulative drift.
 7. **File Safety & Naming**:
+   - **每轮默认合成一条，单打和双打同时出现时各一条**. One round means
+     the current editing request, including any resumed work on that request.
+     Combine all selected highlights in order across sources, games and
+     opponents. Only split by singles vs doubles (including mixed doubles).
+     Never add earlier rounds from the same day or deliver per-source copies
+     unless explicitly requested.
    - Never modify or overwrite the original video.
    - **按剪辑日期集中归档**. All MP4s edited on the same local day go directly
      in `<workspace>/精彩剪辑/YYYY-MM-DD/` for batch publishing. Reuse this folder
      across requests. Never split it by task, source, recording date or rally.
      Honor an explicit user destination.
    - Keep originals in place. Exclude the output tree and existing
-     `*_精彩剪辑*.mp4` files from automatic source discovery.
+     `*_精彩剪辑*.mp4` and `*_精彩合集*.mp4` files from automatic source discovery.
 
 ---
 
@@ -169,6 +175,10 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
 ### Step 3: Watch Previews, Track Full Match Score & Measure Source A/V Offset
 
 1. **Watch every upright preview chunk** (with audio enabled) from start to end:
+   - Identify the active players on this court. Set top-level `mode` to
+     `singles` (1 vs 1) or `doubles` (2 vs 2). For doubles, each score row
+     represents one team. If play changes mode within a recording, create
+     separate logs per mode using the original source timestamps.
    - Identify players (row 0 / row 1 labels & jersey accent colors) and every
      game boundary (`score_reached`, `side_swap`, `opponent_change`, `match_break`).
    - Log **every rally** chronologically in `<scratch_dir>/match_score.json`,
@@ -259,46 +269,54 @@ python "<skill_dir>/scripts/check_av_sync.py" \
      `95` for `-97 ms`, or `0` if already within `±15 ms`). Never over-advance
      into negative territory (sound must not precede contact).
 
-### Step 4: Export Highlight Reel (Zero-Drift Calibrated Pipeline + Scoreboard)
+### Step 4: Export the Entire Round
 
 Use the active video workspace (or the local source's parent if none).
 Capture the local editing date once at the start of the batch. Pass the
 same workspace and date to every export, even if a job crosses midnight.
 The exporter creates or reuses the day folder automatically. It appends
 `_02`, `_03`, etc. on filename collisions. Use the exact printed `Saved:`
-path for verification, indexing and delivery. Use `--out` instead of
-`--workspace` only for an explicitly requested output path.
+path for verification, indexing and delivery.
 
 Keep previews, logs, `match_score.json`, placement diagnostics, and contact
 sheets in scratch. If producing a `精彩回合目录.html`, save it beside the MP4s
 with relative links. Preserve earlier entries or use a distinct index filename
 if an index already exists.
 
-For each scored match source, run [export_highlights.py](./scripts/export_highlights.py)
-with `--score-json` (automatically reads highlight clip ranges and overlays the
-BWF scoreboard at the auto-detected blank corner), confirmed `--rotate`, source
-native `--fps`, and calibrated `--audio-advance-ms`:
+Create **one** `round.json` in scratch. Include only this round's selected
+sources in the requested order (otherwise chronological), with confirmed
+rotation, native integer FPS and measured advance for each. Paths are absolute
+or relative to the manifest. Give each scored entry its own validated
+`score_json` with explicit `mode` and original highlight times. For unscored
+drills or an explicit no-scoreboard request, use `mode` and `clips` instead.
+If the same source contains both modes, list it once per mode. For example:
 
-```bash
-python "<skill_dir>/scripts/export_highlights.py" \
-  --src "<source_video>" \
-  --workspace "<workspace>" \
-  --edit-date "<YYYY-MM-DD>" \
-  --rotate flip180 \
-  --fps 60 \
-  --crf 16 \
-  --audio-advance-ms 90 \
-  --score-json "<scratch_dir>/match_score.json" \
-  --score-pos auto \
-  --placement-preview "<scratch_dir>/placement_final.jpg"
+```json
+[
+  {"src":"../a.mp4","score_json":"a.json","rotate":"flip180","fps":60,"audio_advance_ms":90,"placement_preview":"a.jpg"},
+  {"src":"../b.mp4","score_json":"b.json","rotate":"raw","fps":60,"audio_advance_ms":0,"placement_preview":"b.jpg"}
+]
 ```
 
-*(For non-scored drills/warmups or when the user explicitly requests no
-scoreboard, omit `--score-json` and pass `--clips "start-end,..."` directly.)*
+Run [export_round.py](./scripts/export_round.py) **once**. Each source keeps
+its own scoreboard placement (`score_pos` defaults to `auto`) and calibration:
+
+```bash
+python "<skill_dir>/scripts/export_round.py" \
+  --manifest "<scratch_dir>/round.json" \
+  --workspace "<workspace>" \
+  --edit-date "<YYYY-MM-DD>"
+```
+
+Expect one `Saved:` path per represented mode. If formats differ within a
+group, the exporter uses the largest frame by area with proportional fitting
+and padding, and the highest supplied FPS at 1.0x speed. Report any such
+conversion. For an explicit single-source file destination,
+[export_highlights.py](./scripts/export_highlights.py) still supports `--out`.
 
 ### Step 5: Mandatory Post-Export Verification
 
-Before replying to the user, verify the final exported file directly (with
+Before replying to the user, verify each final merged file directly (with
 `--rotate none`, exactly as a media player opens it!) using
 [check_av_sync.py](./scripts/check_av_sync.py) in `--verify` mode:
 
@@ -313,6 +331,10 @@ python "<skill_dir>/scripts/check_av_sync.py" \
 ```
 
 Confirm ALL checks pass:
+- **Round coverage**: Verify the mode, source order, summed frame count and
+  A/V sync on both sides of every join. Check that a mixed round has exactly
+  two new reels, and a single-mode round has one. Base index links and seek
+  offsets on each final reel's actual path and cumulative frame counts.
 - **Orientation & Metadata**: `1920×1080` (or native landscape), **no** Display
   Matrix rotation, `60 fps` CFR, `yuv420p (bt709)`, `48 kHz` stereo AAC.
 - **Container & Decoder Health**: H.264 `level_idc <= 42`, `max_num_reorder_frames = 0`
