@@ -42,6 +42,7 @@ def make_impact_sheet(ff, video_path, rotate_mode, t_onset, out_img, label, pre_
 
     rot_map = {
         'none': '',
+        'raw': '',
         'flip180': 'hflip,vflip,',
         'cw90': 'transpose=1,',
         'ccw90': 'transpose=2,',
@@ -179,7 +180,7 @@ def main():
     ap = argparse.ArgumentParser(description='Measure or verify badminton A/V impact sync.')
     ap.add_argument('--video', required=True, help='Video path to inspect')
     ap.add_argument('--out-dir', required=True, help='Output directory for contact sheets')
-    ap.add_argument('--rotate', choices=['none', 'flip180', 'cw90', 'ccw90'], default='none')
+    ap.add_argument('--rotate', choices=['none', 'raw', 'flip180', 'cw90', 'ccw90'], default='none')
     ap.add_argument('--windows', default='', help='Comma-separated start-end windows (s), e.g. "42-55,91-101"')
     ap.add_argument('--verify', action='store_true', help='Also run full container/stream/sync verification')
     ap.add_argument('--expected-fps', type=int, default=60)

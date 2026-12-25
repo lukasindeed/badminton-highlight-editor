@@ -6,25 +6,33 @@ description: >-
   user's exact standards: preserve original resolution/FPS/quality, correct
   vertical/rotated orientation to normal upright horizontal view without
   mirroring, keep only exciting highlight rallies, keep original stereo audio
-  and 1.0x speed (pure cut only, no BGM/effects/speed changes), calibrate and
-  verify zero-drift audio-video impact sync, and group all finished reels by local
-  editing date for batch publishing without changing sources.
+  and 1.0x speed (no BGM/filters/speed changes), track continuous multi-game
+  15/21-point match scores (with deuce/cap, side-swap, and opponent-change
+  detection) and overlay a BWF-style live scoreboard in an auto-detected blank
+  corner, calibrate and verify zero-drift audio-video impact sync, and group
+  all finished reels by local editing date for batch publishing without
+  changing sources.
 ---
 
 # Badminton Highlight Editor
 
 Standard workflow for editing raw badminton match videos into crisp, upright,
-zero-drift A/V-synced highlight reels matching the user's fixed preferences.
+zero-drift A/V-synced highlight reels with an automatic blank-zone live match
+scoreboard matching the user's fixed preferences.
 
 ## Fixed Editing Standards
 
 Apply all of these automatically unless the user explicitly overrides one:
 
-1. **Pure Cut Only (只剪辑，不加特效)**:
+1. **Clean Cut + Minimal Scoreboard Only (只剪辑 + 简洁比分牌，不加花哨特效)**:
    - Keep **100% original speed (`1.0x`)** — no slow-motion, no speed-up.
    - Keep **original stereo audio** — no BGM, no sound effects, no voiceover.
      Only apply a tiny `15 ms` amplitude micro-declick fade at cut boundaries.
    - No color filters, subtitles, watermarks, or fancy transitions (hard cuts only).
+   - **Live Match Scoreboard**: On match footage, overlay only the clean
+     BWF-style lightweight match scoreboard in an auto-detected blank corner
+     (omit `--score-json` only for non-scored drills/warmups or if the user
+     explicitly asks for no scoreboard).
 2. **Preserve Original FPS & Quality (保留原有帧数和画质)**:
    - Keep native resolution (typically `1920×1080`), native frame rate (typically
      `60 fps` CFR matching source ~`59.98–60 fps`), and `yuv420p` / `bt709` color.
@@ -44,8 +52,56 @@ Apply all of these automatically unless the user explicitly overrides one:
    - Keep multi-shot rallies, jump smashes, diving/lunging saves, tight net
      duels, deceptive shots, and clean winning finishes.
    - Cut pacing: start ~`0.5–0.8s` before serve motion, end ~`0.8–1.2s` after
-     point conclusion / player reaction.
-5. **Calibrated Zero-Drift A/V Sync (音画精准同步)**:
+     point conclusion / player reaction (leaving enough tail after `score_at`
+     for the live `+1` scoreboard flash to settle cleanly).
+5. **Continuous Multi-Game Score Tracking & Auto Blank-Zone Scoreboard (逐分记分、多局识别与空白角比分牌)**:
+   - **Track ALL rallies in the continuous source video**: Even though short
+     unforced errors and obstructed rallies are excluded from the highlight
+     reel, log **every single point** in `match_score.json` so each highlight
+     clip displays the true match score (e.g. `2-1 → 3-1`, jumping accurately
+     to `8-4 → 9-4`) and ticks `+1` with a `450 ms` gold flash right at the
+     point-ending `score_at` timestamp.
+   - **15-pt / 21-pt Scoring with Deuce & Cap**:
+     - Default `"format": "auto"`, `"cap": "auto"`: auto-infers **15-point**
+       (win by 2, capped at **21**) vs **21-point** (win by 2, capped at **30**)
+       from game completions, unless the user specifies otherwise.
+     - Situational header pills (`加赛` at deuce, `局点` at game point, `胜局`
+       when won) are computed automatically once the format is resolved.
+   - **Multi-Signal New-Game Detection**: Start a new entry in `games` when any
+     of these signals occur:
+     - `score_reached`: score reaches 15/21 win-by-2 or cap (21/30);
+     - `side_swap`: players cross the net and swap near/far halves;
+     - `opponent_change`: a player leaves and a new opponent enters;
+     - `match_break`: extended rest/restart from `0-0`.
+   - **Bind Scores to Player Identity (not Court Half)**:
+     - Label players by clear jersey/visual traits (e.g. `浅蓝衣` vs `白衣`;
+       if shirts look alike, use distinguishing traits such as `戴发带` vs
+       `无发带` or user-supplied names) with distinct accent bar colors.
+     - When players swap sides between games of the same matchup, keep each
+       player on their **same row** so scores follow the player and set wins
+       accumulate automatically (`show_sets` turns on automatically for
+       multi-game series and hides cleanly on single-game clips).
+     - When `opponent_change` occurs (or player names change), the set counter
+       resets to `0-0` for the new matchup.
+   - **Triple Accuracy Verification**:
+     1. *Next-server rule*: In rally-point badminton, whoever serves rally `k+1`
+        won rally `k` (except lets/replays where the same server re-serves from
+        the same box — mark `"winner": null`).
+     2. *Singles serve-box parity*: Even server score → server's **right** box
+        (near player: right half of screen; far player: left half of screen);
+        odd score → server's **left** box. Always run `scoreboard.py validate`
+        and re-inspect any parity or server-continuity warning.
+     3. *Audio callout anchors*: If players shout the score out loud, record
+        `"announced_score": [a, b]` to verify alignment.
+   - **Automatic Blank-Zone Placement**:
+     - Never hardcode a fixed corner. `scoreboard.py detect-zone` (and
+       `export_highlights.py --placement-preview`) samples upright highlight
+       frames, normalizes frame brightness, builds a motion/activity heatmap +
+       background clutter + ceiling-lamp glare map, evaluates all 4 corners
+       (`top-left`, `top-right`, `bottom-left`, `bottom-right`) with local
+       inward refinement, and outputs a 2×2 diagnostic sheet to verify zero
+       occlusion. Override with `--score-pos` if needed.
+6. **Calibrated Zero-Drift A/V Sync (音画精准同步)**:
    - **Always measure intrinsic camera audio lag before exporting.** Many
      Android 1080p60 recordings (e.g. `vivo X300s`) have a constant **`~90–95 ms`**
      audio lag (sound arrives ~90–97 ms after visual near-court impact).
@@ -53,9 +109,10 @@ Apply all of these automatically unless the user explicitly overrides one:
      (visual contact lands in the `0 ms` audio-onset frame; never early; far-court
      hits naturally sit at `+30 to +40 ms` from physical speed of sound).
    - Export with `-copyts` + frame-snapped `fps` + sample-exact `atrim`
-     (`800 samples/frame` at `48 kHz / 60 fps`) so every clip has `0.000 ms`
-     A/V duration mismatch and zero cumulative drift.
-6. **File Safety & Naming**:
+     (`800 samples/frame` at `48 kHz / 60 fps`) and a single cumulative-microsecond
+     `ffconcat` RGBA scoreboard overlay after rotation so every clip maintains
+     `0.000 ms` A/V duration mismatch and zero cumulative drift.
+7. **File Safety & Naming**:
    - Never modify or overwrite the original video.
    - **按剪辑日期集中归档**. All MP4s edited on the same local day go directly
      in `<workspace>/精彩剪辑/YYYY-MM-DD/` for batch publishing. Reuse this folder
@@ -72,7 +129,8 @@ All helper scripts live in `./scripts/` alongside this `SKILL.md` (let
 `<skill_dir>` be the directory containing this file) and use Python +
 `imageio_ffmpeg` + `numpy` + `PIL` (no system `ffmpeg` on `PATH` required; safe
 with Unicode/Chinese paths). Put all temporary files (downloads, previews,
-contact sheets) in a temporary/scratch directory.
+contact sheets, `match_score.json`, placement diagnostics) in a temporary/scratch
+directory.
 
 ### Step 1: Locate Source Video
 
@@ -95,8 +153,9 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
 
 1. Inspect the generated orientation test frames (`orient_autorotate.jpg`,
    `orient_raw.jpg`, `orient_flip180.jpg`, `orient_cw90.jpg`, `orient_ccw90.jpg`).
-   Confirm which `--rotate` mode (`none`, `flip180`, `cw90`, `ccw90`) makes the
-   court upright **and** court text/numbers read left-to-right (not mirrored).
+   Confirm which `--rotate` mode (`none`, `raw`, `flip180`, `cw90`, `ccw90`)
+   makes the court upright **and** court text/numbers read left-to-right (not
+   mirrored).
 2. Re-run without `--probe-only`, passing the confirmed `--rotate <mode>` to
    generate upright timestamped 60s preview chunks + audio hit-cluster summary:
 
@@ -107,13 +166,78 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
   --rotate flip180
 ```
 
-### Step 3: Watch Previews, Select Highlights & Measure Source A/V Offset
+### Step 3: Watch Previews, Track Full Match Score & Measure Source A/V Offset
 
-1. Watch every upright preview chunk to catalog all rallies and select the
-   highlight rallies (start/end timestamps in exact source seconds). For
-   borderline endings or fast sequences, inspect closer clips/frame strips
-   before finalizing cut points.
-2. **Measure intrinsic A/V sync offset on the source video** using
+1. **Watch every upright preview chunk** (with audio enabled) from start to end:
+   - Identify players (row 0 / row 1 labels & jersey accent colors) and every
+     game boundary (`score_reached`, `side_swap`, `opponent_change`, `match_break`).
+   - Log **every rally** chronologically in `<scratch_dir>/match_score.json`,
+     marking exciting rallies with `"highlight": true`, exact `clip_start`,
+     `clip_end`, and point-ending `score_at` (in source seconds). Use the
+     next-server rule, singles `serve_box` (`"right"` / `"left"`), and any
+     spoken `announced_score` to verify every point.
+
+   Minimal `match_score.json` schema:
+
+   ```json
+   {
+     "format": "auto",
+     "cap": "auto",
+     "mode": "singles",
+     "games": [
+       {
+         "game": 1,
+         "new_game_reason": "match_start",
+         "initial_server": 0,
+         "start_score": [0, 0],
+         "players": [
+           {"name": "浅蓝衣", "color": "#58B8F0", "side": "near"},
+           {"name": "白衣", "color": "#E5E7EB", "side": "far"}
+         ],
+         "rallies": [
+           {
+             "start": 42.2, "end": 55.6,
+             "clip_start": 42.2, "clip_end": 55.6, "score_at": 54.3,
+             "winner": 0, "server": 1, "serve_box": "left",
+             "highlight": true, "note": "多拍拉吊后场压制得分"
+           }
+         ]
+       },
+       {
+         "game": 2,
+         "new_game_reason": "score_reached+side_swap",
+         "players": [
+           {"name": "浅蓝衣", "color": "#58B8F0", "side": "far"},
+           {"name": "白衣", "color": "#E5E7EB", "side": "near"}
+         ],
+         "rallies": []
+       }
+     ]
+   }
+   ```
+
+2. **Validate the match score timeline & pre-check blank-zone placement** using
+   [scoreboard.py](./scripts/scoreboard.py):
+
+```bash
+python "<skill_dir>/scripts/scoreboard.py" validate \
+  --score-json "<scratch_dir>/match_score.json"
+
+python "<skill_dir>/scripts/scoreboard.py" detect-zone \
+  --src "<source_video>" \
+  --rotate flip180 \
+  --score-json "<scratch_dir>/match_score.json" \
+  --out-dir "<scratch_dir>/placement"
+```
+
+   - Resolve any server-continuity, singles serve-box parity, or game-boundary
+     warnings by inspecting brief high-FPS clips around the flagged rally.
+   - Open `<scratch_dir>/placement/scoreboard_placement.jpg` (2×2 sheet: corner
+     scores, motion heatmap, real rally overlay, 1:1 crop) and confirm the
+     chosen corner has zero occlusion of players, shuttle flight, net, or
+     glaring lamps. If another corner looks cleaner, pass `--score-pos` in Step 4.
+
+3. **Measure intrinsic A/V sync offset on the source video** using
    [check_av_sync.py](./scripts/check_av_sync.py) across 3–4 highlight windows
    containing loud **near-court** hits (smashes or serves):
 
@@ -125,7 +249,7 @@ python "<skill_dir>/scripts/check_av_sync.py" \
   --windows "42-55,91-101,161-171,193-200"
 ```
 
-3. Open the generated `60fps` impact contact sheets. In each sheet, the
+4. Open the generated `60fps` impact contact sheets. In each sheet, the
    red-bordered frame marks the exact audio hit onset (`0 ms`), and each frame
    shows `dt` relative to that onset (`16.67 ms` step).
    - Locate the exact frame where the **near player's racket contacts the shuttlecock**
@@ -135,7 +259,7 @@ python "<skill_dir>/scripts/check_av_sync.py" \
      `95` for `-97 ms`, or `0` if already within `±15 ms`). Never over-advance
      into negative territory (sound must not precede contact).
 
-### Step 4: Export Highlight Reel (Zero-Drift Calibrated Pipeline)
+### Step 4: Export Highlight Reel (Zero-Drift Calibrated Pipeline + Scoreboard)
 
 Use the active video workspace (or the local source's parent if none).
 Capture the local editing date once at the start of the batch. Pass the
@@ -145,13 +269,15 @@ The exporter creates or reuses the day folder automatically. It appends
 path for verification, indexing and delivery. Use `--out` instead of
 `--workspace` only for an explicitly requested output path.
 
-Keep previews, logs and contact sheets in scratch. If producing a
-`精彩回合目录.html`, save it beside the MP4s with relative links. Preserve
-earlier entries or use a distinct index filename if an index already exists.
+Keep previews, logs, `match_score.json`, placement diagnostics, and contact
+sheets in scratch. If producing a `精彩回合目录.html`, save it beside the MP4s
+with relative links. Preserve earlier entries or use a distinct index filename
+if an index already exists.
 
-For each source, run [export_highlights.py](./scripts/export_highlights.py) with the selected
-clips (`start-end,...`), confirmed `--rotate`, source native `--fps`, and
-calibrated `--audio-advance-ms`:
+For each scored match source, run [export_highlights.py](./scripts/export_highlights.py)
+with `--score-json` (automatically reads highlight clip ranges and overlays the
+BWF scoreboard at the auto-detected blank corner), confirmed `--rotate`, source
+native `--fps`, and calibrated `--audio-advance-ms`:
 
 ```bash
 python "<skill_dir>/scripts/export_highlights.py" \
@@ -162,8 +288,13 @@ python "<skill_dir>/scripts/export_highlights.py" \
   --fps 60 \
   --crf 16 \
   --audio-advance-ms 90 \
-  --clips "42.00-55.30,60.20-66.80,90.90-101.00,160.70-170.90,174.60-188.80,192.90-200.40"
+  --score-json "<scratch_dir>/match_score.json" \
+  --score-pos auto \
+  --placement-preview "<scratch_dir>/placement_final.jpg"
 ```
+
+*(For non-scored drills/warmups or when the user explicitly requests no
+scoreboard, omit `--score-json` and pass `--clips "start-end,..."` directly.)*
 
 ### Step 5: Mandatory Post-Export Verification
 
@@ -178,7 +309,7 @@ python "<skill_dir>/scripts/check_av_sync.py" \
   --out-dir "<scratch_dir>/sync_verify" \
   --verify \
   --expected-fps 60 \
-  --expected-duration 61.90
+  --expected-duration 63.60
 ```
 
 Confirm ALL checks pass:
@@ -187,9 +318,12 @@ Confirm ALL checks pass:
 - **Container & Decoder Health**: H.264 `level_idc <= 42`, `max_num_reorder_frames = 0`
   (no `ctts` box), video frame count matches expected exact duration, audio
   sample count matches `frames * (48000 / fps)` to within 1 AAC frame, clean `stts`.
-- **Visual Impact Sync**: Open the post-export impact sheets and confirm
+- **Visual Impact Sync & Scoreboard Quality**: Open the post-export impact
+  sheets (and sample pre/flash/post score transition frames) to confirm
   near-court racket contact lands inside or within 1 frame (`±17 ms`) of the red
-  `0 ms` audio-onset box, and the image is crisp, upright, and un-mirrored.
+  `0 ms` audio-onset box, the image is crisp, upright, and un-mirrored, and the
+  scoreboard sits cleanly in the blank corner with sharp readable numbers and
+  accurate live `+1` transitions.
 
 ### Step 6: Deliver Concise Summary
 
@@ -200,6 +334,8 @@ links from that folder. Report any missing or failed exports explicitly.
 Reply in the user's language (default Chinese) with:
 - Clickable links to the day folder, each new MP4 and any relevant index.
 - Compact table of output specs (resolution/orientation, FPS, bitrate/encoding,
-  audio sync calibration applied, duration/size).
-- Numbered list of included highlight rallies (original timestamps, duration,
-  one-line highlight description) and brief note of any notable omitted clips.
+  audio sync calibration applied, scoreboard placement/format, duration/size).
+- Per-game score summary (e.g. `第1局 15-12` / `第2局（换边）15-11`) and numbered
+  list of included highlight rallies (original timestamps, score transition
+  `before → after`, duration, one-line highlight description), plus brief note
+  of any notable omitted clips.

@@ -111,6 +111,7 @@ def build_previews_and_audio(ff, src, out_dir, rotate_mode, chunk_sec=60, overla
     # 2. Generate upright timestamped preview chunks with exact source timestamps
     rot_map = {
         'none': '',
+        'raw': '',
         'flip180': 'hflip,vflip,',
         'cw90': 'transpose=1,',
         'ccw90': 'transpose=2,',
@@ -154,7 +155,7 @@ def main():
     ap.add_argument('--out-dir', required=True, help='Output directory for test frames & previews')
     ap.add_argument('--sample-time', type=float, default=15.0, help='Timestamp (s) for orientation test frames')
     ap.add_argument('--probe-only', action='store_true', help='Only probe metadata and orientation test frames')
-    ap.add_argument('--rotate', choices=['none', 'flip180', 'cw90', 'ccw90'], default='flip180')
+    ap.add_argument('--rotate', choices=['none', 'raw', 'flip180', 'cw90', 'ccw90'], default='flip180')
     ap.add_argument('--chunk-sec', type=int, default=60, help='Preview chunk duration in seconds')
     args = ap.parse_args()
 
