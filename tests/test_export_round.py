@@ -73,7 +73,7 @@ class RoundTests(unittest.TestCase):
         self.assertEqual(second.name, '双打_精彩剪辑_02.mp4')
         self.check_reel(second, [(1, 600), (0, 400)])
         self.assertEqual(double.read_bytes(), old)
-        self.assertEqual(set(second.parent.iterdir()), {single, double, second})
+        self.assertEqual(set(second.parent.glob('*.mp4')), {single, double, second})
 
     def test_invalid_or_ambiguous_mode(self):
         (self.root / 'a.mp4').touch()

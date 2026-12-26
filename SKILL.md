@@ -34,12 +34,15 @@ Apply all of these automatically unless the user explicitly overrides one:
      (omit `--score-json` only for non-scored drills/warmups or if the user
      explicitly asks for no scoreboard).
 2. **Preserve Original FPS & Quality (保留原有帧数和画质)**:
-   - Keep native resolution (typically `1920×1080`), native frame rate (typically
-     `60 fps` CFR matching source ~`59.98–60 fps`), and `yuv420p` / `bt709` color.
-   - Encode visually lossless, universally hardware-decodable **H.264 High@L4.2**
-     (`-bf 0`, `-g <fps>`, `-crf 16`, `-preset medium`, `ref=3`,
-     `vbv-maxrate=28000`, `vbv-bufsize=56000`, `AAC 48 kHz stereo 256 kbps`,
-     `+faststart`). Zero B-frames eliminates `ctts`/video `elst` reorder lag.
+   - Keep native resolution (typically `1920×1080`, also supports `2K`/`4K60`), native
+     frame rate (typically `60 fps` CFR matching source ~`59.98–60 fps`), and
+     `yuv420p` / `bt709` color.
+   - Encode visually lossless, universally hardware-decodable **H.264 High**
+     (`-bf 0`, `-g <fps>`, `-crf 16`, `-preset medium`, `stitchable=1:ref=3`,
+     adaptive level & VBV: `L4.2 / 28M` for `<= 1080p60`, `L5.1 / 50M` for `2K/4K30`,
+     `L5.2 / 65M` for `4K60`, `AAC 48 kHz stereo 256 kbps`, `+faststart`).
+     `stitchable=1` locks identical SPS/PPS across parts for seamless `-c:v copy`
+     merging; zero B-frames eliminates `ctts`/video `elst` reorder lag.
 3. **Normal Upright Horizontal Orientation (按正常视角调整)**:
    - Never guess rotation from metadata alone. Visually inspect sample frames first.
    - Common phone-recording quirk (e.g. Android/vivo 1080p60): raw coded pixels
@@ -83,24 +86,42 @@ Apply all of these automatically unless the user explicitly overrides one:
        multi-game series and hides cleanly on single-game clips).
      - When `opponent_change` occurs (or player names change), the set counter
        resets to `0-0` for the new matchup.
-   - **Triple Accuracy Verification**:
+   - **Triple Accuracy Verification (Singles & Doubles)**:
      1. *Next-server rule*: In rally-point badminton, whoever serves rally `k+1`
         won rally `k` (except lets/replays where the same server re-serves from
         the same box — mark `"winner": null`).
-     2. *Singles serve-box parity*: Even server score → server's **right** box
-        (near player: right half of screen; far player: left half of screen);
-        odd score → server's **left** box. Always run `scoreboard.py validate`
-        and re-inspect any parity or server-continuity warning.
+     2. *Serve-box parity (Singles AND Doubles) + Doubles Rotation*: For both
+        singles and doubles, even server score → server's **right** box (near
+        player: right half of screen; far player: left half of screen); odd
+        score → server's **left** box. For doubles, optionally log `"server_member"`
+        (e.g. `"白衣"` / `"深蓝"`) so `scoreboard.py validate` verifies that the
+        same teammate keeps serving during an unbroken run and partners strictly
+        alternate upon regaining serve. Always run `scoreboard.py validate`
+        (or `--manifest round.json` for cross-file continuity) and resolve warnings.
      3. *Audio callout anchors*: If players shout the score out loud, record
         `"announced_score": [a, b]` to verify alignment.
-   - **Automatic Blank-Zone Placement**:
-     - Never hardcode a fixed corner. `scoreboard.py detect-zone` (and
-       `export_highlights.py --placement-preview`) samples upright highlight
-       frames, normalizes frame brightness, builds a motion/activity heatmap +
-       background clutter + ceiling-lamp glare map, evaluates all 4 corners
-       (`top-left`, `top-right`, `bottom-left`, `bottom-right`) with local
-       inward refinement, and outputs a 2×2 diagnostic sheet to verify zero
-       occlusion. Override with `--score-pos` if needed.
+   - **Cross-File Match Continuity**:
+     - When a phone splits a continuous session across multiple MP4 files,
+       `export_round.py` resolves all scored sources in order with
+       `resolve_round_matches`: completed games with matching player/team names
+       automatically carry over set scores (`第1局 → 第2局`, `show_sets=True`);
+       a mid-game file split can set `"continue_game": true` (or
+       `"new_game_reason": "file_split"`) to seamlessly inherit score, sets, and
+       server. Mark unfinished casual games with `"end_reason": "early_end"` to
+       avoid false missed-point warnings.
+   - **Round-Unified Blank-Zone Placement & Card Geometry**:
+     - Never hardcode a fixed corner, and never let the scoreboard jump corners,
+       nudge offsets, or card widths across games/segments within the same
+       merged reel.
+     - `export_round.py` (and `scoreboard.py detect-zone --manifest round.json`)
+       computes **one unified card layout** (`card_w × card_h`, shared `show_sets`
+       column) and runs **joint multi-source blank-zone detection** (weighted
+       mean + worst-source peak motion/clutter/glare heatmap) across all `auto`
+       sources in each mode group, locking one single fixed `(corner, x, y)` and
+       overlaying **after** canvas fitting so mixed-resolution clips stay pixel-
+       aligned. If a source exhibits severe camera-angle occlusion at the locked
+       position, a prominent diagnostic warning is emitted (override per-entry
+       `score_pos` or pass `--allow-pos-fallback` only when genuinely needed).
 6. **Calibrated Zero-Drift A/V Sync (音画精准同步)**:
    - **Always measure intrinsic camera audio lag before exporting.** Many
      Android 1080p60 recordings (e.g. `vivo X300s`) have a constant **`~90–95 ms`**
@@ -134,9 +155,9 @@ Apply all of these automatically unless the user explicitly overrides one:
 All helper scripts live in `./scripts/` alongside this `SKILL.md` (let
 `<skill_dir>` be the directory containing this file) and use Python +
 `imageio_ffmpeg` + `numpy` + `PIL` (no system `ffmpeg` on `PATH` required; safe
-with Unicode/Chinese paths). Put all temporary files (downloads, previews,
-contact sheets, `match_score.json`, placement diagnostics) in a temporary/scratch
-directory.
+with Unicode/Chinese paths). Keep score logs, manifests and calibration records in a persistent project
+folder such as `.edit/projects/<round>/`. Use that folder for `<scratch_dir>` in
+the examples below. Put disposable render caches in `.edit/render-cache/`.
 
 ### Step 1: Locate Source Video
 
@@ -163,7 +184,9 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
    makes the court upright **and** court text/numbers read left-to-right (not
    mirrored).
 2. Re-run without `--probe-only`, passing the confirmed `--rotate <mode>` to
-   generate upright timestamped 60s preview chunks + audio hit-cluster summary:
+   generate crisp upright timestamped 60s preview chunks (`960×540 @ 15fps`) +
+   audio hit-cluster summary + automatic `<scratch_dir>/rally_candidates.json`
+   draft rally timeline:
 
 ```bash
 python "<skill_dir>/scripts/inspect_and_preview.py" \
@@ -184,7 +207,7 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
    - Log **every rally** chronologically in `<scratch_dir>/match_score.json`,
      marking exciting rallies with `"highlight": true`, exact `clip_start`,
      `clip_end`, and point-ending `score_at` (in source seconds). Use the
-     next-server rule, singles `serve_box` (`"right"` / `"left"`), and any
+     next-server rule, singles/doubles `serve_box` (`"right"` / `"left"`), and any
      spoken `announced_score` to verify every point.
 
    Minimal `match_score.json` schema:
@@ -226,10 +249,11 @@ python "<skill_dir>/scripts/inspect_and_preview.py" \
    }
    ```
 
-2. **Validate the match score timeline & pre-check blank-zone placement** using
+2. **Validate the match score timeline & pre-check round blank-zone placement** using
    [scoreboard.py](./scripts/scoreboard.py):
 
 ```bash
+# Single source validation & placement check:
 python "<skill_dir>/scripts/scoreboard.py" validate \
   --score-json "<scratch_dir>/match_score.json"
 
@@ -238,29 +262,42 @@ python "<skill_dir>/scripts/scoreboard.py" detect-zone \
   --rotate flip180 \
   --score-json "<scratch_dir>/match_score.json" \
   --out-dir "<scratch_dir>/placement"
+
+# Multi-source round validation & unified joint blank-zone pre-check:
+python "<skill_dir>/scripts/scoreboard.py" validate \
+  --manifest "<scratch_dir>/round.json"
+
+python "<skill_dir>/scripts/scoreboard.py" detect-zone \
+  --manifest "<scratch_dir>/round.json" \
+  --out-dir "<scratch_dir>/placement"
 ```
 
-   - Resolve any server-continuity, singles serve-box parity, or game-boundary
-     warnings by inspecting brief high-FPS clips around the flagged rally.
-   - Open `<scratch_dir>/placement/scoreboard_placement.jpg` (2×2 sheet: corner
-     scores, motion heatmap, real rally overlay, 1:1 crop) and confirm the
-     chosen corner has zero occlusion of players, shuttle flight, net, or
-     glaring lamps. If another corner looks cleaner, pass `--score-pos` in Step 4.
+   - Resolve any server-continuity, singles/doubles serve-box parity, doubles
+     `server_member` rotation, or game-boundary warnings by inspecting brief
+     high-FPS clips around the flagged rally.
+   - Open `<scratch_dir>/placement/scoreboard_placement_<mode>.jpg` (joint
+     heatmap + per-source real rally overlay at the locked `(x, y)`) and confirm
+     zero occlusion across all sources. Override with `--score-pos` if needed.
 
 3. **Measure intrinsic A/V sync offset on the source video** using
    [check_av_sync.py](./scripts/check_av_sync.py) across 3–4 highlight windows
-   containing loud **near-court** hits (smashes or serves):
+   containing loud **near-court** hits (smashes or serves; pass `--top-k 2` if
+   a window's loudest hit turns out to be far-court):
 
 ```bash
 python "<skill_dir>/scripts/check_av_sync.py" \
   --video "<source_video>" \
   --rotate flip180 \
   --out-dir "<scratch_dir>/sync_src" \
-  --windows "42-55,91-101,161-171,193-200"
+  --windows "42-55,91-101,161-171,193-200" \
+  --top-k 2
 ```
 
-4. Open the generated `60fps` impact contact sheets. In each sheet, the
-   red-bordered frame marks the exact audio hit onset (`0 ms`), and each frame
+4. Open the generated `60fps` impact contact sheets. Check the top court-zone
+   banner (`NEAR-COURT dominant` vs `WARNING: FAR-COURT dominant`): **never**
+   calibrate `--audio-advance-ms` from a far-court hit (`+30–40 ms` speed-of-sound
+   flight delay causes near-court sound to lead video!). In each near-court sheet,
+   the red-bordered frame marks the exact audio hit onset (`0 ms`), and each frame
    shows `dt` relative to that onset (`16.67 ms` step).
    - Locate the exact frame where the **near player's racket contacts the shuttlecock**
      (or the shuttlecock leaves the serving hand).
@@ -278,12 +315,11 @@ The exporter creates or reuses the day folder automatically. It appends
 `_02`, `_03`, etc. on filename collisions. Use the exact printed `Saved:`
 path for verification, indexing and delivery.
 
-Keep previews, logs, `match_score.json`, placement diagnostics, and contact
-sheets in scratch. If producing a `精彩回合目录.html`, save it beside the MP4s
+Retain the project folder, including score JSON, manifest and calibration notes. If producing a `精彩回合目录.html`, save it beside the MP4s
 with relative links. Preserve earlier entries or use a distinct index filename
 if an index already exists.
 
-Create **one** `round.json` in scratch. Include only this round's selected
+Create **one** `round.json` in the project folder. Include only this round's selected
 sources in the requested order (otherwise chronological), with confirmed
 rotation, native integer FPS and measured advance for each. Paths are absolute
 or relative to the manifest. Give each scored entry its own validated
@@ -298,21 +334,38 @@ If the same source contains both modes, list it once per mode. For example:
 ]
 ```
 
-Run [export_round.py](./scripts/export_round.py) **once**. Each source keeps
-its own scoreboard placement (`score_pos` defaults to `auto`) and calibration:
+Run [export_round.py](./scripts/export_round.py) **once**. All `auto`-positioned
+sources in the same mode group share **one unified scoreboard layout and one
+locked pixel position `(x, y)`** (overlaid after canvas fitting), cross-file
+score/set continuity, `stitchable=1`, automatic hidden `.<stem>.meta.json`
+sidecar metadata, and incremental `精彩回合目录.html` updates:
 
 ```bash
 python "<skill_dir>/scripts/export_round.py" \
   --manifest "<scratch_dir>/round.json" \
   --workspace "<workspace>" \
-  --edit-date "<YYYY-MM-DD>"
+  --edit-date "<YYYY-MM-DD>" \
+  --placement-dir "<scratch_dir>/placement"
 ```
 
+Optional flags: `--score-pos <corner|X,Y>` (lock a manual global position),
+`--allow-pos-fallback` (allow single-source fallback only on severe camera-angle
+occlusion), `--prefix <name>` (e.g. `羽超` → `羽超_双打_精彩合集.mp4`), `--no-index`.
+
 Expect one `Saved:` path per represented mode. If formats differ within a
-group, the exporter uses the largest frame by area with proportional fitting
-and padding, and the highest supplied FPS at 1.0x speed. Report any such
-conversion. For an explicit single-source file destination,
-[export_highlights.py](./scripts/export_highlights.py) still supports `--out`.
+group, the exporter fits to the largest frame by area with proportional scaling
+and padding (before overlaying the unified scoreboard), and the highest supplied
+FPS at 1.0x speed. Report any such conversion. For an explicit single-source
+file destination, [export_highlights.py](./scripts/export_highlights.py) still
+supports `--out`.
+
+Preserve custom indexes. The generated index uses a numbered filename and links to older pages when necessary. Use the printed `Index:` path. Ignore mismatched sidecar hashes.
+Review the cleanup preview first. Only disposable .npy, .pcm and generated scoreboard PNGs directly inside `.edit/render-cache/` are eligible. Never delete project folders as a cleanup step.
+
+```bash
+python "<skill_dir>/scripts/cleanup_scratch.py" --workspace "<workspace>"
+python "<skill_dir>/scripts/cleanup_scratch.py" --workspace "<workspace>" --apply
+```
 
 ### Step 5: Mandatory Post-Export Verification
 
@@ -337,7 +390,8 @@ Confirm ALL checks pass:
   offsets on each final reel's actual path and cumulative frame counts.
 - **Orientation & Metadata**: `1920×1080` (or native landscape), **no** Display
   Matrix rotation, `60 fps` CFR, `yuv420p (bt709)`, `48 kHz` stereo AAC.
-- **Container & Decoder Health**: H.264 `level_idc <= 42`, `max_num_reorder_frames = 0`
+- **Container & Decoder Health**: H.264 `level_idc <= 42` for `<= 1080p60`
+  (`<= 51` for `2K/4K30`, `<= 52` for `4K60`), `max_num_reorder_frames = 0`
   (no `ctts` box), video frame count matches expected exact duration, audio
   sample count matches `frames * (48000 / fps)` to within 1 AAC frame, clean `stts`.
 - **Visual Impact Sync & Scoreboard Quality**: Open the post-export impact

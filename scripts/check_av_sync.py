@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
 """
 Step 3 & Step 5 helper for badminton-highlight-editor:
-- Extracts 48kHz audio and finds sharp shuttlecock impact onsets.
-- Generates 60fps (or native FPS) frame contact sheets around each audio onset
-  with exact timestamp and ms offset from audio onset (red border = 0 ms).
-- In --verify mode, also inspects H.264 Level, B-frame reorder count, MP4 atoms
-  (elst/ctts/stts), rotation metadata, exact frame count, and audio sample count.
+- Extracts 48kHz audio and finds sharp shuttlecock impact onsets using transient
+  impulsiveness scoring (rejecting sustained shouts/cheering better than raw peak).
+- Generates native-FPS frame contact sheets around each audio onset with exact
+  timestamp, ms offset from audio onset (red border = 0 ms), and near-court vs
+  far-court visual motion classification (warning against calibrating off far-court
+  smashes that carry +30~40 ms physical acoustic travel delay).
+- In --verify mode, inspects adaptive H.264 Level (L4.2 for 1080p60, L5.1/5.2 for
+  2K/4K60), B-frame reorder count, MP4 atoms (elst/ctts/stts), rotation metadata,
+  exact frame count, and audio sample count.
 """
 import argparse
 import os
@@ -17,19 +21,129 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 
-def find_loudest_onset(x, sr, t_start, t_end):
+def find_candidate_onsets(x, sr, t_start, t_end, top_k=1, min_sep_s=0.6):
+    """
+    Find up to `top_k` crisp shuttle-impact audio onsets in [t_start, t_end].
+    Uses transient impulsiveness (peak * crest_factor) over 20ms bins so brief
+    racket impacts outscore sustained vocal shouts or ambient rumble.
+    Returns list of (t_onset_s, peak_amp) sorted by score descending.
+    """
     i0 = max(0, int(t_start * sr))
     i1 = min(len(x), int(t_end * sr))
     if i1 <= i0 + 100:
+        return []
+    seg = x[i0:i1].astype(np.float32)
+    hp = np.abs(np.diff(seg, prepend=0.0))
+
+    bin_n = max(1, int(round(0.02 * sr)))  # 20ms bins
+    n_bins = len(hp) // bin_n
+    if n_bins < 1:
+        pk = int(np.argmax(hp))
+        val = float(hp[pk])
+        w0 = max(0, pk - int(0.025 * sr))
+        onset_rel = int(np.argmax(hp[w0:pk + 1] > 0.2 * val))
+        return [((i0 + w0 + onset_rel) / float(sr), val)]
+
+    framed = hp[:n_bins * bin_n].reshape(n_bins, bin_n)
+    b_peak = np.max(framed, axis=1)
+    b_rms = np.sqrt(np.mean(framed * framed, axis=1)) + 1e-6
+    crest = np.clip(b_peak / b_rms, 1.0, 8.0)
+    imp_score = b_peak * crest
+
+    min_sep_bins = max(1, int(round(min_sep_s / 0.02)))
+    order = np.argsort(imp_score)[::-1]
+    chosen_bins = []
+    for b in order:
+        if b_peak[b] <= 0.0:
+            break
+        if all(abs(int(b) - prev) >= min_sep_bins for prev in chosen_bins):
+            chosen_bins.append(int(b))
+            if len(chosen_bins) >= max(1, int(top_k)):
+                break
+
+    results = []
+    for b in chosen_bins:
+        s0 = b * bin_n
+        s1 = min(len(hp), (b + 1) * bin_n)
+        pk = s0 + int(np.argmax(hp[s0:s1]))
+        val = float(hp[pk])
+        w0 = max(0, pk - int(0.025 * sr))
+        onset_rel = int(np.argmax(hp[w0:pk + 1] > 0.2 * val))
+        t_onset = (i0 + w0 + onset_rel) / float(sr)
+        results.append((t_onset, val))
+    return results
+
+
+def find_loudest_onset(x, sr, t_start, t_end):
+    cands = find_candidate_onsets(x, sr, t_start, t_end, top_k=1)
+    if not cands:
         return None, 0.0
-    seg = x[i0:i1]
-    hp = np.abs(np.diff(seg, prepend=0))
-    pk = int(np.argmax(hp))
-    val = float(hp[pk])
-    w0 = max(0, pk - int(0.025 * sr))
-    onset_rel = int(np.argmax(hp[w0:pk + 1] > 0.2 * val))
-    t_onset = (i0 + w0 + onset_rel) / float(sr)
-    return t_onset, val
+    return cands[0]
+
+
+def classify_impact_court_zone(frames_rgb, pts_list, t_onset):
+    """
+    Analyze frame-to-frame motion in lower half (near-court) vs upper-mid half (far-court)
+    near the acoustic onset to distinguish near-court hits from far-court hits (+30~40ms lag).
+    """
+    if len(frames_rgb) < 3:
+        return {
+            'zone': 'unknown',
+            'near_energy': 0.0,
+            'far_energy': 0.0,
+            'near_ratio': 0.5,
+            'peak_near_dt_ms': None,
+        }
+    arr = np.stack(frames_rgb, axis=0).astype(np.float32)  # (N, H, W, 3)
+    _, h, w, _ = arr.shape
+    ny0, ny1 = int(h * 0.45), int(h * 0.96)
+    nx0, nx1 = int(w * 0.05), int(w * 0.95)
+    fy0, fy1 = int(h * 0.14), int(h * 0.45)
+    fx0, fx1 = int(w * 0.12), int(w * 0.88)
+
+    near_scores = []
+    far_scores = []
+    dt_list = []
+    for k in range(1, len(arr)):
+        t_f = pts_list[k] if k < len(pts_list) else t_onset
+        dt_ms = (t_f - t_onset) * 1000.0
+        # Inspect motion from -140ms to +45ms relative to audio onset
+        if -145.0 <= dt_ms <= 50.0:
+            diff = np.mean(np.abs(arr[k] - arr[k - 1]), axis=2)
+            # Top-5% localized pixel diff captures fast racket swing / player lunge
+            ne = float(np.percentile(diff[ny0:ny1, nx0:nx1], 95))
+            fe = float(np.percentile(diff[fy0:fy1, fx0:fx1], 95))
+            near_scores.append(ne)
+            far_scores.append(fe)
+            dt_list.append(dt_ms)
+
+    if not near_scores:
+        return {
+            'zone': 'unknown',
+            'near_energy': 0.0,
+            'far_energy': 0.0,
+            'near_ratio': 0.5,
+            'peak_near_dt_ms': None,
+        }
+
+    near_e = float(np.max(near_scores))
+    far_e = float(np.max(far_scores))
+    peak_near_dt = float(dt_list[int(np.argmax(near_scores))])
+    ratio = near_e / (near_e + far_e + 1e-6)
+    if ratio >= 0.56:
+        zone = 'near-court'
+    elif ratio <= 0.44:
+        zone = 'far-court'
+    else:
+        zone = 'mixed'
+
+    return {
+        'zone': zone,
+        'near_energy': round(near_e, 2),
+        'far_energy': round(far_e, 2),
+        'near_ratio': round(ratio, 3),
+        'peak_near_dt_ms': round(peak_near_dt, 1),
+    }
 
 
 def make_impact_sheet(ff, video_path, rotate_mode, t_onset, out_img, label, pre_s=0.220, post_s=0.115):
@@ -60,41 +174,82 @@ def make_impact_sheet(ff, video_path, rotate_mode, t_onset, out_img, label, pre_
     files = sorted(os.listdir(tmp))[:20]
     if not files:
         print(f'  WARNING: no frames extracted for {label}')
-        return
+        return None
+
+    images = [Image.open(os.path.join(tmp, fn)).convert('RGB') for fn in files]
+    frames_np = [np.asarray(im) for im in images]
+    zone_info = classify_impact_court_zone(frames_np, pts, t_onset)
 
     cols = 5
     rows = (len(files) + cols - 1) // cols
     w_im, h_im = 384, 216
-    canvas = Image.new('RGB', (cols * w_im, rows * h_im), (0, 0, 0))
+    banner_h = 28
+    canvas = Image.new('RGB', (cols * w_im, banner_h + rows * h_im), (14, 20, 30))
     draw = ImageDraw.Draw(canvas)
-    for idx, fn in enumerate(files):
-        im = Image.open(os.path.join(tmp, fn))
+
+    zone = zone_info['zone']
+    if zone == 'near-court':
+        banner_col = (134, 239, 172)
+        zone_txt = f'NEAR-COURT dominant (near={zone_info["near_energy"]:.1f}, far={zone_info["far_energy"]:.1f}) - good for calibration'
+    elif zone == 'far-court':
+        banner_col = (252, 165, 165)
+        zone_txt = f'WARNING: FAR-COURT dominant (near={zone_info["near_energy"]:.1f}, far={zone_info["far_energy"]:.1f}) - +30~40ms acoustic lag likely!'
+    else:
+        banner_col = (253, 224, 71)
+        zone_txt = f'MIXED motion (near={zone_info["near_energy"]:.1f}, far={zone_info["far_energy"]:.1f}) - visually confirm near vs far hitter'
+    draw.text((8, 6), f'[{label}] onset={t_onset:.4f}s | {zone_txt}', fill=banner_col)
+
+    for idx, im in enumerate(images):
         r, c = divmod(idx, cols)
-        canvas.paste(im, (c * w_im, r * h_im))
+        x0 = c * w_im
+        y0 = banner_h + r * h_im
+        canvas.paste(im, (x0, y0))
         t_f = pts[idx] if idx < len(pts) else 0.0
         dt_ms = (t_f - t_onset) * 1000.0
         is_hit = abs(dt_ms) < 10.0
         color = (255, 60, 60) if is_hit else (255, 255, 0)
-        draw.rectangle([c * w_im, r * h_im, c * w_im + 275, r * h_im + 24], fill=(0, 0, 0))
-        draw.text((c * w_im + 6, r * h_im + 5), f'{label} {t_f:.3f}s ({dt_ms:+.0f}ms)', fill=color)
+        draw.rectangle([x0, y0, x0 + 275, y0 + 24], fill=(0, 0, 0))
+        draw.text((x0 + 6, y0 + 5), f'{label} {t_f:.3f}s ({dt_ms:+.0f}ms)', fill=color)
         if is_hit:
             draw.rectangle(
-                [c * w_im + 2, r * h_im + 2, (c + 1) * w_im - 3, (r + 1) * h_im - 3],
+                [x0 + 2, y0 + 2, x0 + w_im - 3, y0 + h_im - 3],
                 outline=(255, 0, 0), width=4,
             )
     canvas.save(out_img, quality=85)
-    print(f'  Saved impact sheet: {out_img} ({len(files)} frames, onset={t_onset:.4f}s)')
+    print(f'  Saved impact sheet: {out_img} ({len(files)} frames, onset={t_onset:.4f}s, {zone_txt})')
+    return zone_info
+
+
+def _expected_max_level_idc(w, h, fps):
+    mb_w = (w + 15) // 16
+    mb_h = (h + 15) // 16
+    frame_mbs = mb_w * mb_h
+    mbps = frame_mbs * (fps or 60)
+    if frame_mbs <= 8704 and mbps <= 522240:
+        return 42
+    if frame_mbs <= 36864 and mbps <= 983040:
+        return 51
+    return 52
 
 
 def verify_container(ff, video_path, expected_fps=None, expected_duration=None):
     print('=== CONTAINER & STREAM VERIFICATION ===')
     p = subprocess.run([ff, '-i', video_path], capture_output=True, text=True)
     has_rot = False
+    vid_w, vid_h = 1920, 1080
     for line in p.stderr.splitlines():
         if any(k in line for k in ['Duration', 'Stream', 'Display Matrix', 'rotation']):
             print(' ', line.strip())
             if 'Display Matrix' in line or 'rotation' in line:
                 has_rot = True
+        if 'Video:' in line:
+            for tok in line.split(','):
+                tok = tok.strip().split(' ')[0]
+                if 'x' in tok:
+                    parts = tok.split('x')
+                    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                        vid_w, vid_h = int(parts[0]), int(parts[1])
+                        break
 
     # Trace H.264 SPS headers
     pt = subprocess.run(
@@ -102,9 +257,28 @@ def verify_container(ff, video_path, expected_fps=None, expected_duration=None):
          '-bsf:v', 'trace_headers', '-frames:v', '2', '-f', 'null', '-'],
         capture_output=True, text=True,
     )
+    level_idc = None
+    reorder_frames = None
     for line in pt.stderr.splitlines():
         if any(k in line for k in ['profile_idc', 'level_idc', 'max_num_ref_frames', 'max_num_reorder_frames']):
             print(' ', line.strip())
+            if 'level_idc' in line and '=' in line and level_idc is None:
+                try:
+                    level_idc = int(line.split('=')[-1].strip())
+                except ValueError:
+                    pass
+            if 'max_num_reorder_frames' in line and '=' in line and reorder_frames is None:
+                try:
+                    reorder_frames = int(line.split('=')[-1].strip())
+                except ValueError:
+                    pass
+
+    max_allowed_lvl = _expected_max_level_idc(vid_w, vid_h, expected_fps)
+    if level_idc is not None:
+        lvl_status = 'OK' if level_idc <= max_allowed_lvl else f'WARN (expected <= {max_allowed_lvl})'
+        print(f'  H.264 Level check ({vid_w}x{vid_h}@{expected_fps or 60}fps): level_idc={level_idc} [{lvl_status}]')
+    if reorder_frames is not None:
+        print(f'  B-frame reorder check: max_num_reorder_frames={reorder_frames} [{"OK" if reorder_frames == 0 else "WARN"}]')
 
     # Exact frame & sample counts
     pv = subprocess.run([ff, '-v', 'info', '-i', video_path, '-map', '0:v:0', '-vf', 'showinfo', '-f', 'null', '-'],
@@ -182,6 +356,7 @@ def main():
     ap.add_argument('--out-dir', required=True, help='Output directory for contact sheets')
     ap.add_argument('--rotate', choices=['none', 'raw', 'flip180', 'cw90', 'ccw90'], default='none')
     ap.add_argument('--windows', default='', help='Comma-separated start-end windows (s), e.g. "42-55,91-101"')
+    ap.add_argument('--top-k', type=int, default=1, help='Number of transient impact peaks to extract per window (default: 1)')
     ap.add_argument('--verify', action='store_true', help='Also run full container/stream/sync verification')
     ap.add_argument('--expected-fps', type=int, default=60)
     ap.add_argument('--expected-duration', type=float, default=None)
@@ -221,12 +396,12 @@ def main():
     pre_s = 0.125 if args.verify else 0.220
     post_s = 0.130 if args.verify else 0.115
     for label, a, b in windows:
-        t_onset, amp = find_loudest_onset(x, sr, a, b)
-        if t_onset is None:
-            continue
-        print(f'[{label}] window=[{a:.1f}s, {b:.1f}s] -> loudest onset={t_onset:.4f}s (amp={amp:.3f})')
-        out_img = os.path.join(args.out_dir, f'impact_{label}.jpg')
-        make_impact_sheet(ff, args.video, args.rotate, t_onset, out_img, label, pre_s=pre_s, post_s=post_s)
+        cands = find_candidate_onsets(x, sr, a, b, top_k=args.top_k)
+        for rank, (t_onset, amp) in enumerate(cands, 1):
+            tag = label if args.top_k == 1 else f'{label}_p{rank}'
+            print(f'[{tag}] window=[{a:.1f}s, {b:.1f}s] -> impact onset={t_onset:.4f}s (amp={amp:.3f})')
+            out_img = os.path.join(args.out_dir, f'impact_{tag}.jpg')
+            make_impact_sheet(ff, args.video, args.rotate, t_onset, out_img, tag, pre_s=pre_s, post_s=post_s)
 
 
 if __name__ == '__main__':

@@ -4,9 +4,12 @@ Step 1-2 helper for badminton-highlight-editor:
 - Inspects source video streams, resolution, FPS, rotation metadata, and device info.
 - Extracts orientation test frames (autorotate, raw, flip180, cw90, ccw90) so the
   agent can visually confirm the exact upright, un-mirrored rotation mode.
-- Generates lightweight upright timestamped 60s preview chunks + audio hit clusters.
+- Detects audio shuttle-impact clusters and exports rally_candidates.json as a
+  timestamped draft skeleton for Step 3 score tracking (reducing missed rallies).
+- Generates crisp upright timestamped 60s preview chunks (default 960x540 @ 15fps).
 """
 import argparse
+import json
 import os
 import subprocess
 import wave
@@ -79,12 +82,114 @@ def _drawtext_font_opt():
     return ''
 
 
-def build_previews_and_audio(ff, src, out_dir, rotate_mode, chunk_sec=60, overlap_sec=2):
+def detect_rally_candidates(x, sr, dur_total=None, max_gap_s=2.8, min_shot_sep_s=0.32):
+    """
+    Detect sharp shuttle-impact transients in normalized mono audio `x` and cluster
+    them into candidate badminton rallies.
+
+    Returns list of candidate dicts with approx_start, approx_end, est_shots,
+    suggested_clip_start, suggested_clip_end, last_hit_at, peak_amp, likely_highlight.
+    """
+    if len(x) < max(160, int(sr * 0.2)):
+        return []
+    if dur_total is None:
+        dur_total = len(x) / float(sr)
+
+    hp = np.abs(np.diff(x.astype(np.float32), prepend=0.0))
+    hop = max(1, int(round(sr * 0.01)))  # 10ms frames
+    n_bins = len(hp) // hop
+    if n_bins < 10:
+        return []
+
+    framed = hp[:n_bins * hop].reshape(n_bins, hop)
+    peak_env = np.max(framed, axis=1)
+    rms_env = np.sqrt(np.mean(framed * framed, axis=1)) + 1e-6
+    crest = peak_env / rms_env
+
+    # Adaptive impulse threshold
+    noise_floor = float(np.percentile(peak_env, 75))
+    p92 = float(np.percentile(peak_env, 92))
+    hit_thresh = max(0.035, noise_floor * 2.5, p92 * 0.55)
+
+    # Local median background (~0.5s window) to reject sustained shouts/cheering
+    win = 25  # +/- 0.25s
+    local_bg = np.empty_like(peak_env)
+    for i in range(n_bins):
+        a = max(0, i - win)
+        b = min(n_bins, i + win + 1)
+        local_bg[i] = float(np.median(peak_env[a:b]))
+
+    cand_bins = np.where((peak_env >= hit_thresh) & (peak_env >= local_bg * 2.1) & (crest >= 1.8))[0]
+    if len(cand_bins) == 0:
+        return []
+
+    # Greedy peak picking with refractory spacing (min_shot_sep_s)
+    min_sep_bins = max(1, int(round(min_shot_sep_s / 0.01)))
+    order = cand_bins[np.argsort(peak_env[cand_bins])[::-1]]
+    taken = np.zeros(n_bins, dtype=bool)
+    hit_bins = []
+    for idx in order:
+        lo = max(0, idx - min_sep_bins)
+        hi = min(n_bins, idx + min_sep_bins + 1)
+        if not np.any(taken[lo:hi]):
+            taken[idx] = True
+            hit_bins.append(int(idx))
+    hit_bins.sort()
+
+    # Cluster consecutive hits separated by <= max_gap_s into rallies
+    clusters = []
+    cur = [hit_bins[0]]
+    for b in hit_bins[1:]:
+        if (b - cur[-1]) * 0.01 <= max_gap_s:
+            cur.append(b)
+        else:
+            clusters.append(cur)
+            cur = [b]
+    clusters.append(cur)
+
+    candidates = []
+    for cl in clusters:
+        amps = [float(peak_env[b]) for b in cl]
+        max_amp = max(amps)
+        est_shots = len(cl)
+        # Keep >= 2 shots, or 1 loud isolated hit (quick service fault / kill)
+        if est_shots < 2 and max_amp < hit_thresh * 1.65:
+            continue
+        first_t = cl[0] * 0.01
+        last_t = cl[-1] * 0.01
+        approx_end = min(dur_total, last_t + 0.9)
+        dur_s = max(0.5, approx_end - first_t)
+        candidates.append({
+            'index': len(candidates) + 1,
+            'approx_start': round(first_t, 2),
+            'approx_end': round(approx_end, 2),
+            'suggested_clip_start': round(max(0.0, first_t - 0.7), 2),
+            'suggested_clip_end': round(min(dur_total, last_t + 1.1), 2),
+            'last_hit_at': round(last_t, 2),
+            'duration_s': round(dur_s, 2),
+            'est_shots': est_shots,
+            'peak_amp': round(max_amp, 4),
+            'likely_highlight': bool(est_shots >= 6 or (est_shots >= 4 and dur_s >= 5.0)),
+        })
+    return candidates
+
+
+def build_previews_and_audio(
+    ff,
+    src,
+    out_dir,
+    rotate_mode,
+    chunk_sec=60,
+    overlap_sec=2,
+    preview_width=960,
+    preview_fps=15,
+    preview_crf=26,
+):
     os.makedirs(out_dir, exist_ok=True)
     dur_total = parse_duration_s(ff, src)
-    print(f'\nSource duration: {dur_total:.2f}s | rotate={rotate_mode}')
+    print(f'\nSource duration: {dur_total:.2f}s | rotate={rotate_mode} | preview={preview_width}w@{preview_fps}fps')
 
-    # 1. Extract 16kHz mono wav and summarize sharp shuttle-hit clusters
+    # 1. Extract 16kHz mono wav, summarize shuttle-hit clusters & export rally_candidates.json
     wav_path = os.path.join(out_dir, 'audio_16k.wav')
     subprocess.run(
         [ff, '-y', '-i', src, '-vn', '-ac', '1', '-ar', '16000', wav_path],
@@ -96,19 +201,38 @@ def build_previews_and_audio(ff, src, out_dir, rotate_mode, chunk_sec=60, overla
     hp = np.abs(np.diff(x, prepend=0))
     hop = int(sr * 0.1)
     n_bins = len(hp) // hop
-    peaks = np.max(hp[:n_bins * hop].reshape(n_bins, hop), axis=1)
-    thresh = float(np.percentile(peaks, 85))
-    print(f'\n=== AUDIO HIT DENSITY (10s bins, p85={thresh:.4f}) ===')
-    for s in range(0, int(dur_total) + 1, 10):
-        sl = peaks[s * 10 : (s + 10) * 10]
-        if len(sl) == 0:
-            break
-        cnt = int(np.sum(sl > thresh))
-        mx = float(np.max(sl))
-        bar = '#' * min(cnt, 40)
-        print(f'  {s:3d}s-{s+10:3d}s | hits:{cnt:2d} max:{mx:.2f} | {bar}')
+    if n_bins > 0:
+        peaks = np.max(hp[:n_bins * hop].reshape(n_bins, hop), axis=1)
+        thresh = float(np.percentile(peaks, 85))
+        print(f'\n=== AUDIO HIT DENSITY (10s bins, p85={thresh:.4f}) ===')
+        for s in range(0, int(dur_total) + 1, 10):
+            sl = peaks[s * 10 : (s + 10) * 10]
+            if len(sl) == 0:
+                break
+            cnt = int(np.sum(sl > thresh))
+            mx = float(np.max(sl))
+            bar = '#' * min(cnt, 40)
+            print(f'  {s:3d}s-{s+10:3d}s | hits:{cnt:2d} max:{mx:.2f} | {bar}')
 
-    # 2. Generate upright timestamped preview chunks with exact source timestamps
+    candidates = detect_rally_candidates(x, sr, dur_total=dur_total)
+    cand_path = os.path.join(out_dir, 'rally_candidates.json')
+    with open(cand_path, 'w', encoding='utf-8') as f:
+        json.dump({
+            'source': os.path.abspath(src),
+            'duration_s': round(dur_total, 2),
+            'candidate_count': len(candidates),
+            'likely_highlights': sum(1 for c in candidates if c['likely_highlight']),
+            'candidates': candidates,
+        }, f, ensure_ascii=False, indent=2)
+    print(f'\n=== CANDIDATE RALLIES ({len(candidates)} detected -> {cand_path}) ===')
+    for c in candidates:
+        mark = '★' if c['likely_highlight'] else ' '
+        print(
+            f'  {mark} #{c["index"]:02d} [{c["approx_start"]:6.1f}s - {c["approx_end"]:6.1f}s] '
+            f'dur={c["duration_s"]:4.1f}s | shots~{c["est_shots"]:2d} | peak={c["peak_amp"]:.2f}'
+        )
+
+    # 2. Generate crisp upright timestamped preview chunks with exact source timestamps
     rot_map = {
         'none': '',
         'raw': '',
@@ -129,13 +253,13 @@ def build_previews_and_audio(ff, src, out_dir, rotate_mode, chunk_sec=60, overla
         draw = (
             f"drawtext={font_opt}"
             f"text='%{{pts\\:hms\\:{start}}} (t=%{{eif\\:t+{start}\\:d}}s)':"
-            "x=10:y=10:fontsize=24:fontcolor=yellow:box=1:boxcolor=black@0.75"
+            "x=12:y=12:fontsize=28:fontcolor=yellow:box=1:boxcolor=black@0.75"
         )
-        vf = f'{rot_vf}scale=640:360,{draw}'
+        vf = f'{rot_vf}scale={preview_width}:-2,{draw}'
         cmd = [ff, '-y'] + in_flags + [
             '-ss', str(start), '-t', f'{dur:.2f}', '-i', src,
-            '-vf', vf, '-r', '10',
-            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p',
+            '-vf', vf, '-r', str(preview_fps),
+            '-c:v', 'libx264', '-preset', 'veryfast', '-crf', str(preview_crf), '-pix_fmt', 'yuv420p',
             '-c:a', 'aac', '-ac', '1', '-ar', '48000', '-b:a', '64k',
             out_mp4,
         ]
@@ -157,12 +281,24 @@ def main():
     ap.add_argument('--probe-only', action='store_true', help='Only probe metadata and orientation test frames')
     ap.add_argument('--rotate', choices=['none', 'raw', 'flip180', 'cw90', 'ccw90'], default='flip180')
     ap.add_argument('--chunk-sec', type=int, default=60, help='Preview chunk duration in seconds')
+    ap.add_argument('--preview-width', type=int, default=960, help='Preview video width (default: 960 -> 960x540)')
+    ap.add_argument('--preview-fps', type=int, default=15, help='Preview frame rate (default: 15)')
+    ap.add_argument('--preview-crf', type=int, default=26, help='Preview CRF quality (default: 26)')
     args = ap.parse_args()
 
     ff = imageio_ffmpeg.get_ffmpeg_exe()
     run_probe(ff, args.src, args.out_dir, args.sample_time)
     if not args.probe_only:
-        build_previews_and_audio(ff, args.src, args.out_dir, args.rotate, chunk_sec=args.chunk_sec)
+        build_previews_and_audio(
+            ff,
+            args.src,
+            args.out_dir,
+            args.rotate,
+            chunk_sec=args.chunk_sec,
+            preview_width=args.preview_width,
+            preview_fps=args.preview_fps,
+            preview_crf=args.preview_crf,
+        )
 
 
 if __name__ == '__main__':
